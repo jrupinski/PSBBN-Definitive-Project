@@ -2178,6 +2178,78 @@ gate_rc=$?
 set -e
 [[ "$gate_rc" -ne 0 ]] && ok ext2-check-fails-on-damage || bad ext2-check-fails-on-damage
 
+# --- an orphan inode left by PS2 Linux is preened when staged -------------
+# A file deleted while open, then the PS2 switched off: no name, link count
+# 0, no dtime, inode and blocks still allocated.
+plant_orphan() {
+    local img="$1" dbg=/opt/homebrew/opt/e2fsprogs/sbin/debugfs payload ino
+    payload=$(mktemp)
+    head -c 20000 /dev/urandom > "$payload"
+    "$dbg" -w -R "write $payload orphan" "$img" >/dev/null 2>&1
+    ino=$("$dbg" -R 'stat orphan' "$img" 2>/dev/null | awk '/^Inode:/ { print $2 }')
+    printf 'unlink orphan\nsif <%s> links_count 0\n' "$ino" | "$dbg" -w -f - "$img" >/dev/null 2>&1
+    rm -f "$payload"
+}
+or_img=$(mktemp)
+dd if=/dev/zero of="$or_img" bs=1048576 count=8 status=none 2>/dev/null || dd if=/dev/zero of="$or_img" bs=1048576 count=8 >/dev/null
+psbbn_format_ext2_file "$or_img" >/dev/null
+plant_orphan "$or_img"
+set +e
+or_out=$(psbbn_ext2_check "$or_img" 2>&1)
+or_gate=$?
+set -e
+if [[ "$or_gate" -ne 0 && "$or_out" == *"has zero dtime"* ]] && psbbn_ext2_preen "$or_img" 2>/dev/null && psbbn_ext2_check "$or_img"; then
+    ok ext2-preen-clears-orphan
+else
+    bad "ext2-preen-clears-orphan gate=$or_gate $(head -n 2 <<<"$or_out")"
+fi
+# damage e2fsck -p will not decide alone fails the preen
+/opt/homebrew/opt/e2fsprogs/sbin/debugfs -w -R 'write /etc/hosts hosts' "$or_img" >/dev/null 2>&1
+/opt/homebrew/opt/e2fsprogs/sbin/debugfs -w -R 'sif hosts block[0] 99999999' "$or_img" >/dev/null 2>&1
+set +e
+psbbn_ext2_preen "$or_img" >/dev/null 2>&1
+or_preen=$?
+set -e
+[[ "$or_preen" -ne 0 ]] && ok ext2-preen-fails-on-damage || bad ext2-preen-fails-on-damage
+rm -f "$or_img"
+
+# mount, tar and umount on a slice that comes off the drive with an orphan
+or_slice=$(mktemp)
+dd if=/dev/zero of="$or_slice" bs=1048576 count=8 status=none 2>/dev/null || dd if=/dev/zero of="$or_slice" bs=1048576 count=8 >/dev/null
+psbbn_format_ext2_file "$or_slice" >/dev/null
+plant_orphan "$or_slice"
+printf 'device=%s\nstart=0\nsectors=16384\n' "$or_slice" > "$or_slice.meta"
+or_mnt=$(mktemp -d)
+or_state=$(mktemp -d)
+or_archive=$(mktemp)
+python3 - "$or_archive" << 'PY'
+import io, sys, tarfile
+info = tarfile.TarInfo("boot.txt")
+data = b"update\n"
+info.size = len(data)
+info.mode = 0o644
+info.mtime = 1700000000
+with tarfile.open(sys.argv[1], "w:gz") as tf:
+    tf.addfile(info, io.BytesIO(data))
+PY
+or_rc=0
+or_log=$(mktemp)
+PSBBN_MOUNT_STATE="$or_state" "$bin/mount" "$or_slice" "$or_mnt" >"$or_log" 2>&1 || or_rc=$?
+if [[ "$or_rc" -eq 0 ]]; then
+    PSBBN_MOUNT_STATE="$or_state" "$bin/tar" zxpf "$or_archive" -C "$or_mnt" >>"$or_log" 2>&1 || or_rc=$?
+fi
+if [[ "$or_rc" -eq 0 ]]; then
+    PSBBN_MOUNT_STATE="$or_state" "$bin/umount" "$or_mnt" >>"$or_log" 2>&1 || or_rc=$?
+fi
+or_boot=$(/opt/homebrew/opt/e2fsprogs/sbin/debugfs -R 'cat boot.txt' "$or_slice" 2>/dev/null || true)
+if [[ "$or_rc" -eq 0 && "$or_boot" == *update* ]] && grep -q 'zero dtime.  FIXED' "$or_log" \
+    && /opt/homebrew/opt/e2fsprogs/sbin/e2fsck -fn "$or_slice" >/dev/null 2>&1; then
+    ok stage-ext2-preens-orphan
+else
+    bad "stage-ext2-preens-orphan rc=$or_rc boot=$(printf %q "$or_boot") out=$(printf %q "$(cat "$or_log")")"
+fi
+rm -rf "$or_slice" "$or_slice.meta" "$or_mnt" "$or_state" "$or_archive" "$or_log"
+
 # --- PFS re-stage: existing directories, changed files, removals ----------
 pfs2_mnt=$(mktemp -d)
 pfs2_state=$(mktemp -d)

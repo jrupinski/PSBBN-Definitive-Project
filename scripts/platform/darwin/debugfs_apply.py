@@ -16,8 +16,15 @@ Two e2fsprogs behaviours matter for the PSBBN root filesystem:
   re-created, and after every apply the image is checked with e2fsck; a
   zombie that slipped through is cleared, anything else fails the apply.
 
+The image read off the drive can already be unclean. PS2 Linux keeps a
+deleted file's inode and blocks until the last process closes it, and ext2
+has no journal: a PS2 switched off before that leaves "Deleted inode N has
+zero dtime". --preen repairs it with e2fsck -p when the partition is
+staged, before anything is written, so the check judges only this run.
+
 Usage: debugfs_apply.py IMAGE SCRIPT      apply, then check
        debugfs_apply.py --check IMAGE     check only
+       debugfs_apply.py --preen IMAGE     repair what is safe to repair
 Exit status is 0 only when every command succeeded and e2fsck is clean.
 On failure only the failing commands and their messages are printed.
 """
@@ -229,11 +236,35 @@ def check(image):
     return 1
 
 
+# e2fsck -p fixes only what needs no decision and exits 4 on anything
+# else. Exit 1 means it fixed something; 2 only asks for a reboot when the
+# image is a mounted root, which a slice file never is. A clean image is
+# left alone: -p would still stamp the superblock, and unmount would write
+# that chunk back to a partition nothing else changed.
+def preen(image):
+    rc, _out = fsck(image)
+    if rc == 0:
+        return 0
+    e2fsck = tool("e2fsck", "PSBBN_E2FSCK")
+    proc = subprocess.run([e2fsck, "-fp", image], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **TEXT)
+    if proc.returncode & ~3 == 0:
+        if proc.returncode:
+            sys.stderr.write(proc.stdout)
+        return 0
+    sys.stderr.write("e2fsck cannot repair %s by itself (exit %d):\n" % (image, proc.returncode))
+    for line in proc.stdout.splitlines():
+        if line:
+            sys.stderr.write("  %s\n" % line)
+    return 1
+
+
 def main(argv):
     if len(argv) == 3 and argv[1] == "--check":
         return check(argv[2])
+    if len(argv) == 3 and argv[1] == "--preen":
+        return preen(argv[2])
     if len(argv) != 3:
-        sys.stderr.write("usage: debugfs_apply.py IMAGE SCRIPT | --check IMAGE\n")
+        sys.stderr.write("usage: debugfs_apply.py IMAGE SCRIPT | --check IMAGE | --preen IMAGE\n")
         return 2
     image, script_path = argv[1], argv[2]
     debugfs = tool("debugfs", "PSBBN_DEBUGFS")

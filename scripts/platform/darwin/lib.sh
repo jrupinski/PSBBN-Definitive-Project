@@ -1130,6 +1130,13 @@ psbbn_ext2_check() {
     "$(psbbn_python)" "$_psbbn_darwin_dir/debugfs_apply.py" --check "$1"
 }
 
+# e2fsck -p on a slice just staged: a PS2 switched off with a deleted file
+# still open leaves an orphan inode the gate would refuse. Unmount writes
+# the repair to the drive with everything else.
+psbbn_ext2_preen() {
+    "$(psbbn_python)" "$_psbbn_darwin_dir/debugfs_apply.py" --preen "$1"
+}
+
 # Write the staged directory back into the ext2 image.
 # With a manifest only entries that changed since the snapshot are touched:
 # new and modified files are written, files the installer removed are

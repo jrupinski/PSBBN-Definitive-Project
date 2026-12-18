@@ -53,6 +53,7 @@ stage_slice() {
     mkdir -p "$mnt"
     case "$kind" in
         ext2)
+            psbbn_ext2_preen "$slice" || return $?
             psbbn_ext2_export "$slice" "$mnt" || return $?
             psbbn_stage_save "$mnt" "$slice" ext2
             psbbn_manifest_write "$mnt" || return $?
